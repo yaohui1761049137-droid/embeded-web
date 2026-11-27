@@ -49,7 +49,7 @@ def parse_js_nics(html_text):
 # check, applied to the timesync and ntpmon interfaces.
 CGI_ACTIONS = (
     ("timesync.cgi", "src/timesync.cgi.c", ("status", "setmode")),
-    ("ntpmon.cgi",   "src/ntpmon.cgi.c",   ("stats", "acl_op")),
+    ("ntpmon.cgi",   "src/ntpmon.cgi.c",   ("stats", "acl_op", "history")),
     ("log.cgi",      "src/log.cgi.c",      ("sources", "tail")),
 )
 

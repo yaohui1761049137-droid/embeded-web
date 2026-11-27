@@ -55,7 +55,7 @@ int main(void) {
     /* ── POST: process login ────────────────────────────────────── */
     if (auth_init(gate_db_path()) != 0) {
         cgi_header("application/json; charset=utf-8");
-        printf("{\"status\":\"error\",\"message\":\"Database error\"}");
+        printf("{\"status\":\"error\",\"message\":\"暂时无法读取账号信息，请稍后重试\"}");
         return 0;
     }
 
@@ -64,7 +64,7 @@ int main(void) {
 
     if (!user || !pass || !*user || !*pass) {
         cgi_header("application/json; charset=utf-8");
-        printf("{\"status\":\"error\",\"message\":\"Missing credentials\"}");
+        printf("{\"status\":\"error\",\"message\":\"请输入用户名和密码\"}");
         auth_cleanup();
         return 0;
     }
@@ -72,7 +72,7 @@ int main(void) {
     int user_id = -1;
     if (auth_user_login(user, pass, &user_id) < 0) {
         cgi_header("application/json; charset=utf-8");
-        printf("{\"status\":\"error\",\"message\":\"Invalid credentials\"}");
+        printf("{\"status\":\"error\",\"message\":\"用户名或密码错误\"}");
         auth_cleanup();
         return 0;
     }
@@ -84,7 +84,7 @@ int main(void) {
 
     if (!auth_session_create(user_id, client_ip, sid, csrf)) {
         cgi_header("application/json; charset=utf-8");
-        printf("{\"status\":\"error\",\"message\":\"Session creation failed\"}");
+        printf("{\"status\":\"error\",\"message\":\"暂时无法创建登录会话，请重试\"}");
         auth_cleanup();
         return 0;
     }

@@ -8,19 +8,22 @@ Wants=chrony.service
 Type=simple
 # Needs CAP_NET_RAW for AF_PACKET and root for `iptables -I OUTPUT`.
 User=root
+Group=www-data
+StateDirectory=ntp-client-history
+StateDirectoryMode=0750
+UMask=0027
+Environment=NTP_HISTORY_DB=/var/lib/ntp-client-history/history.sqlite3
 # -i 1: the 1-minute UI view plots per-second samples, so the snapshot (and
 # the iptables OUTPUT poll feeding it) must land every second.
 ExecStart=/usr/local/bin/ntp_nic_monitor -f /var/db/ntp_nic.json -i 1
 Restart=always
 RestartSec=5
-# Unprivileged hardening: the daemon only reads packets and runs iptables.
+# Restrict the collector while allowing its snapshot and history database.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=full
-# Log to the journal; this daemon intentionally keeps no log file of its own
-# (the /var/log situation on this board is already being cleaned up — see
-# docs/system-log-audit-2026-09-17.md).
+# Collector diagnostics go to the journal.
 StandardOutput=journal
 StandardError=journal
 

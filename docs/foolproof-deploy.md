@@ -69,7 +69,7 @@ Buster 已进归档区，`deb.debian.org` 上没有 buster-backports，别找错
 |---|---|
 | 板卡 SSH | `root@192.168.1.111`，密码 `root` |
 | Web 面板 | `https://192.168.1.111`（自签证书，浏览器/curl 加 `-k`） |
-| 面板管理员（最终） | `root` / `Testpassword1234@@`（2026-09-21 用户自行改密，双 @ 结尾） |
+| 面板管理员（最终） | `root`，密码由现场管理员设置并保管。 |
 | 面板初始密码（首登强制改密，用完即失效） | `root` / `admin` |
 | 板上关键路径 | `/home/www`（前端+`cgi-bin/`）、`/var/db/myapp.db`、`/etc/lighttpd/`、`/usr/local/bin/`、`/run/pps_tod/`、`/var/log/pps_tod/` |
 | 授时串口 | `/dev/ttyS7`（uart7-m1 overlay），PPS=`/dev/gpiochip3` line5 |
@@ -158,7 +158,7 @@ python deploy\verify_login.py
 ```
 
 流程自动完成：root/admin 首登 → 302 强制跳 `/change.html` → 改密为
-`Testpassword1234@` → 重登录 → 控制面板（74KB）打开 → 输出 `[RESULT] PASS`。
+现场配置的验证密码 → 重登录 → 打开控制面板 → 输出 `[RESULT] PASS`。
 **这是把正式密码写进数据库的一步，跳过它后续 verify_functions 会登录失败。**
 
 ## 7. Step5：系统集成（sudoers / NTP 监控 / 回滚看门狗）
@@ -183,11 +183,9 @@ ssh -o BatchMode=yes root@192.168.1.111 "systemctl disable --now systemd-time-wa
 **验收**：`INTEGRATION-OK`；lighttpd/chrony/ntp-nic-monitor/ntp-stats.timer 全 active；
 两个 sudoers 文件 `parsed OK`。
 
-**看门狗 NTP 服务守卫（2026-09-22 起内置）**：`pps_tod_watchdog.conf` 的
-`NTP_GUARD=1` 让看门狗在 DEGRADED/RECOVERING 时自动 `chronyc deny all`
-（板卡时间不可信时停止对外应答 NTP，避免客户端校到假时间），恢复后从
-`/etc/chrony/acl-web.conf` 重放 allow。维护时想手动停 chrony 服务就把
-NTP_GUARD 设 0。闭环实测见 `docs/evidence_ntp_guard.txt`。
+**卫星失锁与守时**。失锁期间，铷钟仍提供有效 PPS 和 TOD 时，板卡继续向已放行客户端提供 NTP 授时。参考链路中断时，由 Chrony 按现有时源配置报告同步状态。看门狗记录断流和降级告警，并按限额尝试恢复 `pps_tod`。
+
+升级已启用旧版看门狗的板卡时，先部署新版看门狗。若旧版已写入运行时拒绝规则，在维护窗口核对持久化 ACL，重启 Chrony 加载该配置，再用已有授权的客户端验证应答。
 
 ## 8. Step6：功能全流程验证（12 步）
 
@@ -297,7 +295,7 @@ Step1 引导SSH      python deploy\kbdint_ssh.py
 Step2 依赖         scp debs\*.deb → dpkg -r ntp → dpkg -i ×4
 Step3 HTTPS        scp config → 证书 → enable lighttpd → curl 验收
 Step4 CGI          tar src → scp src.tar.gz + www/* + build_on_board.sh → bash
-Step5 验证登录     python deploy\verify_login.py（设置 Testpassword1234@）
+Step5 验证登录     python deploy\verify_login.py（验证首登改密流程）
 Step6 系统集成     scp 8 个文件 + integrate_system.sh → bash → mask time-wait-sync
 Step7 功能验证     python deploy\verify_functions.py（12/12 PASS）
 Step8 重启复测     md5 基线 → reboot → 5 服务自启 + mdsum -c + 功能 12 步再来一遍

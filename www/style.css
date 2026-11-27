@@ -19,12 +19,14 @@ body {
    LOGIN PAGE — split layout
    ============================================ */
 
+.login-page {
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+}
+
 .split-layout {
     display: flex;
     min-height: 100vh;
 }
-
-/* Left side — placeholder */
 
 .split-left {
     flex: 1;
@@ -34,49 +36,11 @@ body {
     padding: 3rem;
 }
 
-.brand-placeholder {
-    text-align: center;
-}
-
-.brand-ring {
-    width: 140px;
-    height: 140px;
-    margin: 0 auto 1.5rem;
-    border-radius: 50%;
-    border: 2px dashed rgba(160, 150, 180, 0.3);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    position: relative;
-}
-
-.brand-ring::before {
-    content: "";
-    position: absolute;
-    inset: 12px;
-    border-radius: 50%;
-    border: 2px dashed rgba(160, 150, 180, 0.18);
-}
-
-.brand-ring::after {
-    content: "";
-    position: absolute;
-    inset: 30px;
-    border-radius: 50%;
-    background: rgba(196, 181, 208, 0.15);
-    animation: pulse-ring 3s ease-in-out infinite;
-}
-
-@keyframes pulse-ring {
-    0%, 100% { transform: scale(1); opacity: 0.5; }
-    50% { transform: scale(1.08); opacity: 0.8; }
-}
-
-.brand-hint {
-    color: rgba(120, 110, 140, 0.5);
-    font-size: 0.85rem;
-    letter-spacing: 0.05em;
-    margin-top: 0.5rem;
+.brand-logo {
+    display: block;
+    width: min(100%, 16rem);
+    height: auto;
+    mix-blend-mode: darken;
 }
 
 /* Right side — login card */
@@ -118,7 +82,6 @@ body {
 }
 
 .login-header h1 {
-    font-family: "Playfair Display", Georgia, serif;
     font-weight: 600;
     font-size: 1.8rem;
     color: #2d2d3a;
@@ -126,7 +89,7 @@ body {
 }
 
 .login-subtitle {
-    color: #9a9aab;
+    color: #6a6a7a;
     font-size: 0.9rem;
     font-weight: 400;
 }
@@ -142,7 +105,6 @@ body {
     color: #6a6a7a;
     margin-bottom: 0.4rem;
     letter-spacing: 0.03em;
-    text-transform: uppercase;
 }
 
 .input-wrap {
@@ -211,6 +173,28 @@ body {
     transform: translateY(0);
 }
 
+.login-page .login-btn {
+    background: #695477;
+}
+
+.login-page .login-btn:focus-visible {
+    outline: 2px solid #695477;
+    outline-offset: 3px;
+}
+
+@media (max-width: 700px) {
+    .split-layout { flex-direction: column; }
+    .split-left { flex: 0 0 auto; padding: 1.5rem 1rem 0; }
+    .brand-logo { width: min(40vw, 8rem); }
+    .split-right { flex: 0 0 auto; padding: 1rem; }
+    .login-card { padding: 2rem 1.5rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .login-page .login-card { animation: none; }
+    .login-page .login-btn { transition: none; }
+}
+
 .login-footer {
     text-align: center;
     margin-top: 1.5rem;
@@ -242,6 +226,8 @@ body {
     border-bottom: 1px solid rgba(200, 190, 210, 0.25);
     display: flex;
     align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
     padding: 0 1.5rem;
     height: 58px;
     position: sticky;
@@ -253,8 +239,10 @@ body {
     display: flex;
     gap: 0.15rem;
     overflow-x: auto;
-    flex: 1;
+    flex: 0 1 auto;
+    min-width: 0;
     justify-content: center;
+    justify-content: safe center;
     -ms-overflow-style: none;
     scrollbar-width: none;
 }
@@ -286,21 +274,36 @@ body {
 }
 
 .nav-right {
-    margin-left: auto;
+    flex: none;
 }
 
 .logout-link {
-    padding: 0.5rem 1rem;
+    padding: 0.45rem 0.85rem;
+    font: inherit;
     font-size: 0.82rem;
-    color: #b8a0a0;
-    text-decoration: none;
+    font-weight: 500;
+    color: #63536f;
+    border: 1px solid #bcb0c5;
     border-radius: 6px;
-    transition: color 0.2s, background 0.2s;
+    background: transparent;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.2s, background 0.2s;
 }
 
 .logout-link:hover {
-    color: #cc6060;
-    background: rgba(204, 96, 96, 0.08);
+    border-color: #9c89a9;
+    background: #eee8f3;
+}
+
+.logout-link:focus-visible {
+    outline: 2px solid #695477;
+    outline-offset: 2px;
+}
+
+@media (max-width: 700px) {
+    .top-nav { gap: 0.5rem; padding-inline: 0.75rem; }
+    .logout-link { padding-inline: 0.55rem; }
 }
 
 /* Main content area */

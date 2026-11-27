@@ -2,6 +2,16 @@
 # System integration for embeded-web on LubanCat (README steps 3 / 3b / 3c / 4).
 set -e
 
+monitor_src=${NTP_MONITOR_SRC_DIR:-/tmp/src}
+for source in ntp_history.c ntp_history.h sqlite3.c sqlite3.h; do
+  test -f "$monitor_src/$source" || { echo "Missing NTP monitor build source: $monitor_src/$source" >&2; exit 1; }
+done
+monitor_build=$(mktemp -d)
+trap 'rm -rf -- "$monitor_build"' EXIT
+gcc -O2 -c -DSQLITE_THREADSAFE=0 "$monitor_src/sqlite3.c" -o "$monitor_build/sqlite3.o"
+gcc -O2 -Wall -I "$monitor_src" -o "$monitor_build/ntp_nic_monitor" \
+  /tmp/ntp_nic_monitor.c "$monitor_src/ntp_history.c" "$monitor_build/sqlite3.o" -pthread -ldl
+
 # ---- Step 3: www-data sudoers whitelist (nmcli + rollback watchdog arming)
 cat > /etc/sudoers.d/99-www-nmcli <<'EOF'
 www-data ALL=(ALL) NOPASSWD: /usr/bin/nmcli -t -f NAME\,UUID connection show, /usr/bin/nmcli -t connection show *, /usr/bin/nmcli -t device show *, /usr/bin/nmcli connection show *, /usr/bin/nmcli connection add type ethernet ifname *, /usr/bin/nmcli connection modify *, /usr/bin/nmcli connection up *, /usr/bin/systemd-run --on-active=180 /usr/local/bin/rollback_watchdog.sh
@@ -20,7 +30,7 @@ cp /tmp/ntp-stats.service /tmp/ntp-stats.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now ntp-stats.timer
 
-gcc -O2 -Wall -o /usr/local/bin/ntp_nic_monitor /tmp/ntp_nic_monitor.c
+install -m 0755 "$monitor_build/ntp_nic_monitor" /usr/local/bin/ntp_nic_monitor
 cp /tmp/ntp-nic-monitor.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now ntp-nic-monitor

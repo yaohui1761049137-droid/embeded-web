@@ -12,7 +12,6 @@
 </head>
 <body>
 <script>
-/* Redirect if no session cookie — prevents direct URL access bypassing login */
 /* Helper: read CSRF token from cookie (not HttpOnly, JS-readable) */
 function getCSRF() {
     return (window._currentUser && window._currentUser.csrf) || '';
@@ -29,9 +28,18 @@ function policyError(pw) {
     if (!/[^A-Za-z0-9]/.test(pw)) return '密码需包含特殊符号';
     return '';
 }
-if (!document.cookie.match(/csrf_token=/)) {
-    window.location.href = '/index.html';
+function requirePanelSession() {
+    if (/(?:^|;\s*)csrf_token=[^;]+/.test(document.cookie)) return true;
+    window.location.replace('/index.html');
+    return false;
 }
+requirePanelSession();
+window.addEventListener('pageshow', function(event) {
+    if (event.persisted && requirePanelSession()) window.location.reload();
+});
+document.addEventListener('visibilitychange', function() {
+    if (document.visibilityState === 'visible') requirePanelSession();
+});
 
 /* ADR-0002: password expiry warning (daysLeft injected by main.cgi) */
 (function() {
@@ -56,8 +64,11 @@ if (!document.cookie.match(/csrf_token=/)) {
 <a data-tab="timesync" onclick="switchTab('timesync')">时间服务校验设置</a>
 	<a data-tab="usermgr" onclick="switchTab('usermgr');loadUserList()" id="nav-usermgr" style="display:none">用户管理</a>
 	<a data-tab="log" onclick="switchTab('log');loadLogSources()" id="nav-log" style="display:none">系统日志</a>
-	<a href="/change.html">修改密码</a>
+	<a href="/change.html" onclick="return requirePanelSession()">修改密码</a>
 	</div>
+<form class="nav-right" method="post" action="/cgi-bin/logout.cgi">
+    <button class="logout-link" type="submit">退出登录</button>
+</form>
 </nav>
 
 <!-- Main content area -->
@@ -202,9 +213,50 @@ if (!document.cookie.match(/csrf_token=/)) {
 #tab-monitor .nic-seg button.active {
     color: #7a6a8a; background: rgba(196, 181, 208, 0.28); border-color: #c4b5d0;
 }
+#tab-monitor [hidden] { display: none; }
+.monitor-views {
+    display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 0 0 1rem;
+}
+.monitor-views button, .history-pagination button {
+    font: inherit; font-size: 0.85rem; color: #554760;
+    padding: 0.48rem 0.8rem; border: 1px solid #d9d1e2;
+    border-radius: 6px; background: #fff; cursor: pointer;
+}
+.monitor-views button[aria-pressed="true"] {
+    font-weight: 600; background: #eee8f3; border-color: #ab97bd;
+}
+#monitor-history > .panel-body { padding: 0.9rem 1rem; }
+.history-filters {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+    gap: 0.7rem; align-items: end;
+}
+.history-filters label {
+    display: grid; gap: 0.3rem; min-width: 0; font-size: 0.82rem; color: #554760;
+}
+.history-filters .input-full { width: 100%; min-width: 0; }
+.history-filters .btn-set { padding-inline: 1rem; }
+.history-caption { margin-top: 0.7rem; font-size: 0.82rem; color: #554760; }
+.history-table-wrap { overflow-x: auto; }
+.history-table-wrap th, .history-table-wrap td { white-space: nowrap; }
+.history-pagination { display: flex; gap: 0.7rem; flex-wrap: wrap; align-items: center; }
+.history-pagination button:disabled { opacity: 0.6; cursor: default; }
+#history-count { font-size: 0.82rem; color: #554760; }
+#history-status { margin-top: 0.6rem; }
+#history-status:empty { display: block; margin: 0; padding: 0; }
+@media (max-width: 760px) {
+    .history-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 </style>
 <h2>服务监控及报警</h2>
 
+<div class="monitor-views" role="group" aria-label="监控视图">
+<button type="button" id="monitor-view-live" aria-pressed="true" aria-controls="monitor-live"
+        onclick="setMonitorView('live')">实时监控</button>
+<button type="button" id="monitor-view-history" aria-pressed="false" aria-controls="monitor-history"
+        onclick="setMonitorView('history')">NTP 客户端历史</button>
+</div>
+
+<section id="monitor-live" aria-labelledby="monitor-view-live">
 <!-- Page-level time range.  Reuses the app's connected-rectangle segmented
      control (.board-tab), deliberately NOT the rounded pills used for the
      interface filter: time and interface are orthogonal dimensions and the
@@ -311,7 +363,42 @@ if (!document.cookie.match(/csrf_token=/)) {
 </div>
 <div class="chart-meta" id="cli-note">仅列出近 1 分钟内有请求的客户端，按累计请求数排序、每网口最多 32 个；请求数为该客户端被本进程见到起的累计值。仅统计入向 UDP/123 包（含未通过 ACL 的请求）。</div>
 </div>
+</section>
 
+<section id="monitor-history" class="config-panel" aria-labelledby="monitor-view-history" hidden>
+<div class="panel-body">
+<form id="history-filters" class="history-filters">
+<label>网口
+<select id="history-nic" class="input-full"><option value="">全部网口</option></select>
+</label>
+<label>客户端 IPv4
+<input type="text" id="history-ip" class="input-full" maxlength="15" autocomplete="off" placeholder="如 192.0.2.10">
+</label>
+<label>起始日期
+<input type="date" id="history-from" class="input-full" required>
+</label>
+<label>结束日期
+<input type="date" id="history-to" class="input-full" required>
+</label>
+<button type="submit" class="btn-set">查询</button>
+</form>
+<p class="history-caption">保留最近 30 天。日期和请求时间使用北京时间（UTC+08:00）。请求数包含设备收到后被访问规则拒绝的请求。</p>
+<p id="history-status" class="status-msg" role="status"></p>
+</div>
+<div class="history-table-wrap">
+<table class="user-table" aria-label="NTP 客户端历史记录">
+<thead>
+<tr><th scope="col">网口</th><th scope="col">客户端 IP</th><th scope="col">首次请求</th><th scope="col">最近请求</th><th scope="col">请求次数</th></tr>
+</thead>
+<tbody id="history-rows"></tbody>
+</table>
+</div>
+<div class="panel-body history-pagination" role="group" aria-label="历史记录分页">
+<button type="button" id="history-prev" disabled>上一页</button>
+<button type="button" id="history-next" disabled>下一页</button>
+<p id="history-count" role="status"></p>
+</div>
+</section>
 </div>
 
 <div id="tab-timesync" class="tab-content">
@@ -485,7 +572,8 @@ function switchTab(tab) {
     for (var i = 0; i < panels.length; i++) panels[i].classList.remove('active');
     document.querySelector('.nav-links a[data-tab="' + tab + '"]').classList.add('active');
     document.getElementById('tab-' + tab).classList.add('active');
-    if (tab === 'monitor' && typeof monitorTabShown === 'function') monitorTabShown();
+    if (tab === 'monitor') monitorViewShown();
+    else cancelHistoryQuery();
 }
 
 /* ================================================================
@@ -1266,9 +1354,11 @@ function escHtml(s) {
 }
 
 function loadNtpMon() {
+    if (!monitorViewVisible('live')) return;
     var xhr = new XMLHttpRequest();
     xhr.open('GET', '/cgi-bin/ntpmon.cgi?action=stats', true);
     xhr.onload = function() {
+        if (!monitorViewVisible('live')) return;
         if (xhr.status != 200) { monSetStatus('查询失败 (HTTP ' + xhr.status + ')', 'error'); return; }
         try {
             var r = JSON.parse(xhr.responseText);
@@ -1283,6 +1373,184 @@ function loadNtpMon() {
     };
     xhr.onerror = function() { monSetStatus('网络错误', 'error'); };
     xhr.send();
+}
+
+var monitorView = 'live';
+var historyRequest = null;
+var historyFilters = null;
+var historyPage = 1;
+
+function monitorViewVisible(view) {
+    return monitorView === view && document.getElementById('tab-monitor').classList.contains('active');
+}
+
+function setMonitorView(view) {
+    if (view === monitorView) return;
+    cancelHistoryQuery();
+    monitorView = view;
+    ['live', 'history'].forEach(function(name) {
+        var selected = name === view;
+        document.getElementById('monitor-' + name).hidden = !selected;
+        document.getElementById('monitor-view-' + name).setAttribute('aria-pressed', selected);
+    });
+    monitorViewShown();
+}
+
+function monitorViewShown() {
+    if (monitorViewVisible('live')) {
+        monitorTabShown();
+        loadNtpMon();
+    } else if (monitorViewVisible('history')) {
+        if (!historyFilters) historyFilters = {};
+        queryHistory(historyPage);
+    }
+}
+
+function ntpCstDate(seconds) {
+    return new Date((seconds + 8 * 3600) * 1000).toISOString();
+}
+
+function updateHistoryInterfaces(names) {
+    var select = document.getElementById('history-nic');
+    var selection = select.value;
+    var interfaces = NICS.map(function(entry) { return entry.nic; });
+    names.forEach(function(name) {
+        if (typeof name === 'string' && name && interfaces.indexOf(name) < 0) interfaces.push(name);
+    });
+    select.options.length = 1;
+    interfaces.sort().forEach(function(name) {
+        var option = document.createElement('option');
+        option.value = option.textContent = name;
+        select.appendChild(option);
+    });
+    if (interfaces.indexOf(selection) >= 0) select.value = selection;
+}
+
+function historyStatus(message, type) {
+    var status = document.getElementById('history-status');
+    status.textContent = message;
+    status.className = 'status-msg status-' + type;
+}
+
+function applyHistoryFilters() {
+    cancelHistoryQuery();
+    var filters = {
+        nic: document.getElementById('history-nic').value,
+        ip: document.getElementById('history-ip').value.trim(),
+        from: document.getElementById('history-from').value,
+        to: document.getElementById('history-to').value
+    };
+    var octets = filters.ip.split('.');
+    if (filters.ip && (octets.length !== 4 || octets.some(function(octet) {
+        return !/^(0|[1-9][0-9]{0,2})$/.test(octet) || Number(octet) > 255;
+    }))) {
+        historyStatus('请输入完整的 IPv4 地址，例如 192.0.2.10。', 'error');
+        document.getElementById('history-ip').focus();
+        return;
+    }
+    if (!filters.from || !filters.to || filters.from > filters.to) {
+        historyStatus('请选择有效的起止日期。', 'error');
+        return;
+    }
+    historyFilters = filters;
+    historyPage = 1;
+    queryHistory(1);
+}
+
+function cancelHistoryQuery() {
+    if (!historyRequest) return;
+    var xhr = historyRequest;
+    historyRequest = null;
+    xhr.abort();
+}
+
+function queryHistory(page) {
+    if (!monitorViewVisible('history') || !historyFilters) return;
+    cancelHistoryQuery();
+    document.getElementById('history-rows').textContent = '';
+    document.getElementById('history-count').textContent = '';
+    document.getElementById('history-prev').disabled = true;
+    document.getElementById('history-next').disabled = true;
+    historyStatus('正在查询…', 'info');
+
+    var params = Object.keys(historyFilters).map(function(key) {
+        return key + '=' + encodeURIComponent(historyFilters[key]);
+    });
+    var xhr = new XMLHttpRequest();
+    historyRequest = xhr;
+    xhr.open('GET', '/cgi-bin/ntpmon.cgi?action=history&page=' + page +
+        (params.length ? '&' + params.join('&') : ''), true);
+    xhr.timeout = 15000;
+    xhr.onload = function() {
+        if (historyRequest !== xhr) return;
+        historyRequest = null;
+        if (xhr.status === 401 || xhr.status === 403) {
+            historyStatus('无法访问历史记录，请重新登录。', 'error');
+            return;
+        }
+        try {
+            var result = JSON.parse(xhr.responseText);
+            if (xhr.status !== 200 || result.status !== 'ok') {
+                historyStatus(result.message || '查询失败，请重试。', 'error');
+                return;
+            }
+            if (!historyFilters.from && Number.isFinite(result.server_ts)) {
+                historyFilters.from = ntpCstDate(result.server_ts - 6 * 86400).slice(0, 10);
+                historyFilters.to = ntpCstDate(result.server_ts).slice(0, 10);
+                document.getElementById('history-from').value = historyFilters.from;
+                document.getElementById('history-to').value = historyFilters.to;
+            }
+            renderHistory(result);
+        } catch (e) {
+            historyStatus('无法读取历史查询结果，请重试。', 'error');
+        }
+    };
+    xhr.onerror = xhr.ontimeout = function() {
+        if (historyRequest !== xhr) return;
+        historyRequest = null;
+        historyStatus('查询连接失败，请重试。', 'error');
+    };
+    xhr.send();
+}
+
+function renderHistory(result) {
+    var body = document.getElementById('history-rows');
+    var rows = document.createDocumentFragment();
+    result.rows.forEach(function(client) {
+        var row = document.createElement('tr');
+        [client.nic, client.ip, ntpCstDate(client.first_seen).slice(0, 19).replace('T', ' '),
+         ntpCstDate(client.last_seen).slice(0, 19).replace('T', ' '), fmtNum(client.requests)]
+            .forEach(function(value) {
+                row.insertCell().textContent = value;
+            });
+        rows.appendChild(row);
+    });
+    if (!result.rows.length) {
+        var emptyRow = document.createElement('tr');
+        var cell = emptyRow.insertCell();
+        cell.colSpan = 5;
+        cell.className = 'placeholder-text';
+        cell.textContent = '所选条件下暂无请求记录。';
+        rows.appendChild(emptyRow);
+    }
+    body.appendChild(rows);
+    updateHistoryInterfaces(result.interfaces || []);
+    historyPage = result.page;
+    var pageCount = Math.ceil(result.total / result.page_size);
+    document.getElementById('history-count').textContent = '共 ' + fmtNum(result.total) + ' 条记录' +
+        (pageCount ? ' · 第 ' + historyPage + ' / ' + pageCount + ' 页' : '');
+    document.getElementById('history-prev').disabled = historyPage <= 1;
+    document.getElementById('history-next').disabled = historyPage >= pageCount;
+    if (result.history_state === 'degraded' || result.dropped > 0) {
+        historyStatus('采集或保存异常，当前历史可能不完整。' +
+            (result.dropped > 0 ? ' 已漏记 ' + fmtNum(result.dropped) + ' 次请求。' : ''), 'error');
+    } else if (result.history_state === 'stopped') {
+        historyStatus('历史采集服务未运行，当前显示已保存的记录。', 'error');
+    } else if (result.history_state === 'starting') {
+        historyStatus('历史采集服务正在启动，稍后可再次查询。', 'info');
+    } else {
+        historyStatus('', 'info');
+    }
 }
 
 /* ── ACL panel ─────────────────────────────────────────────────── */
@@ -1874,7 +2142,16 @@ buildNICTabs();
 loadNICConfig();   /* landing tab is 网络参数配置: load its data on boot */
 loadTimesyncStatus();
 setInterval(loadTimesyncStatus, 3000);
-loadNtpMon();
+var historyToday = Math.floor(Date.now() / 1000);
+document.getElementById('history-from').value = ntpCstDate(historyToday - 6 * 86400).slice(0, 10);
+document.getElementById('history-to').value = ntpCstDate(historyToday).slice(0, 10);
+updateHistoryInterfaces([]);
+document.getElementById('history-filters').addEventListener('submit', function(event) {
+    event.preventDefault();
+    applyHistoryFilters();
+});
+document.getElementById('history-prev').addEventListener('click', function() { queryHistory(historyPage - 1); });
+document.getElementById('history-next').addEventListener('click', function() { queryHistory(historyPage + 1); });
 /* 1m view plots per-second samples: poll the stats snapshot every 3s so the
  * newest seconds appear near-live; the wider ranges stay on the 60s poll. */
 function schedNtpMon() {

@@ -3,13 +3,13 @@
 Chains the foolproof-deploy.md Step1-Step8 flow (Step9 timing optional):
 SSH bootstrap -> hostname & banner identity -> offline deps -> HTTPS phase ->
 CGI build -> panel password -> system integration (+ time-wait-sync mask) ->
-verification 12/12 -> (optional) --with-timing timing stack + NTP serving
-guard -> (optional) --reboot re-test.
+verification 12/12 -> (optional) --with-timing PPS/TOD stack ->
+(optional) --reboot re-test.
 
 Every stage is idempotent: it detects what is already deployed and skips it,
 so the driver can be re-run safely on a partially deployed board.  Board-side
 work reuses the repo's proven scripts (build_on_board.sh, integrate_system.sh,
-install_timing_stack.sh, fix_crlf_and_start.sh, enable_uart7_overlay.sh) —
+install_timing_stack.sh, enable_uart7_overlay.sh) —
 nothing is reimplemented here.
 
 Usage (PC, python 3.10+ with paramiko):
@@ -106,13 +106,18 @@ class Driver:
         rc = stdout.channel.recv_exit_status()
         return rc, out, err
 
-    def upload(self, local, remote_name=None):
+    def upload(self, local, remote_name=None, normalize_lf=False):
         try:
             self.sftp.stat(REMOTE_DIR)
         except OSError:
             self.sftp.mkdir(REMOTE_DIR, 0o755)
         name = remote_name or os.path.basename(local)
-        self.sftp.put(local, REMOTE_DIR + "/" + name)
+        remote = REMOTE_DIR + "/" + name
+        if normalize_lf:
+            with open(local, "rb") as source, self.sftp.open(remote, "wb") as target:
+                target.write(source.read().replace(b"\r\n", b"\n"))
+        else:
+            self.sftp.put(local, remote)
 
 
 def sh(d, cmd, timeout=300, show=True):
@@ -261,7 +266,7 @@ def stage_cgi(d, opt):
                  if os.path.isfile(os.path.join(wwwdir, f))]
     for f in www_files:
         d.upload(os.path.join(wwwdir, f))
-    d.upload(find_script("build_on_board.sh"))
+    d.upload(find_script("build_on_board.sh"), normalize_lf=True)
     # board scripts (build_on_board.sh et al.) expect their inputs flat in
     # /tmp, not in /tmp/deploy_all — mirror them there (clean-board safe)
     d.run("cp /tmp/deploy_all/src.tar.gz %s /tmp/" %
@@ -351,14 +356,18 @@ def stage_integrate(d, opt):
         for f in ("chrony_acl_apply.sh", "ntp_stats_sample.sh", "ntp_nic_monitor.c",
                   "ntp-stats.service", "ntp-stats.timer", "ntp-nic-monitor.service",
                   "rollback_watchdog.sh", "rollback-recover.service"):
-            d.upload(find(os.path.join(REPO, f)))
+            d.upload(find(os.path.join(REPO, f)), normalize_lf=True)
+        monitor_sources = ("ntp_history.c", "ntp_history.h", "sqlite3.c", "sqlite3.h")
+        for filename in monitor_sources:
+            d.upload(os.path.join(REPO, "src", filename))
         # integrate_system.sh reads these flat from /tmp — mirror them there
         d.run("cp /tmp/deploy_all/chrony_acl_apply.sh /tmp/deploy_all/ntp_stats_sample.sh "
               "/tmp/deploy_all/ntp_nic_monitor.c /tmp/deploy_all/ntp-stats.service "
               "/tmp/deploy_all/ntp-stats.timer /tmp/deploy_all/ntp-nic-monitor.service "
               "/tmp/deploy_all/rollback_watchdog.sh /tmp/deploy_all/rollback-recover.service /tmp/")
-        d.upload(find_script("integrate_system.sh"))
-        ok, out = sh(d, "bash /tmp/deploy_all/integrate_system.sh 2>&1 | tail -6",
+        d.upload(find_script("integrate_system.sh"), normalize_lf=True)
+        ok, out = sh(d, "NTP_MONITOR_SRC_DIR=/tmp/deploy_all "
+                     "bash /tmp/deploy_all/integrate_system.sh 2>&1 | tail -6",
                      timeout=600)
         if "INTEGRATION-OK" not in out:
             print("  [integrate] FAIL")
@@ -372,11 +381,30 @@ def stage_integrate(d, opt):
     return ok
 
 
+TIMING_LOCK_CHECK = r"""
+export LC_ALL=C
+status=/run/pps_tod/status
+test -s "$status" || exit 1
+mtime=$(stat -c %Y "$status") || exit 1
+now=$(date +%s) || exit 1
+age=$((now - mtime))
+test "$age" -ge 0 && test "$age" -le 5 &&
+awk -F= '
+    $1 == "good" && $2 == 1 { good=1 }
+    $1 == "anchor_fresh" && $2 == 1 { anchor=1 }
+    $1 == "last_good_age_s" && $2 ~ /^[0-9]+$/ && $2 <= 5 { fresh=1 }
+    END { exit !(good && anchor && fresh) }
+' "$status" &&
+chronyc -n sources | grep -Eq '^#\*[[:space:]]+PPS([[:space:]]|$)' &&
+chronyc tracking | grep -Eq '^Leap status[[:space:]]*:[[:space:]]*Normal$'
+"""
+
+
 def stage_timing(d, opt):
     _, out, _ = d.run("[ -e /dev/ttyS7 ] && echo yes || echo no")
     if "no" in out:
         print("  [timing] /dev/ttyS7 缺失 → 启用 uart7 overlay 并重启板卡…")
-        d.upload(find_script("enable_uart7_overlay.sh"))
+        d.upload(find_script("enable_uart7_overlay.sh"), normalize_lf=True)
         d.run("bash /tmp/deploy_all/enable_uart7_overlay.sh >/dev/null 2>&1; "
               "sync; (sleep 2; reboot) >/dev/null 2>&1 &")
         if not d.reconnect():
@@ -386,65 +414,35 @@ def stage_timing(d, opt):
         if "no" in out:
             print("  [timing] overlay 已应用但 /dev/ttyS7 仍缺失 — 检查 uEnv")
             return False
-    d.upload(find_script("install_timing_stack.sh"))
-    d.upload(find_script("fix_crlf_and_start.sh"))
+    d.upload(find_script("install_timing_stack.sh"), normalize_lf=True)
     # install_timing_stack.sh expects the pps_tod sources at /tmp/<name>
     pt_dir = os.path.join(REPO, "pps_tod")
-    if os.path.isdir(pt_dir):
-        for f in sorted(os.listdir(pt_dir)):
-            p = os.path.join(pt_dir, f)
-            if os.path.isfile(p):
-                self_put = d.sftp.put(p, "/tmp/" + f)
-    sh(d, "bash /tmp/deploy_all/install_timing_stack.sh 2>&1 | tail -8", show=False)
-    # install_timing_stack.sh pipes gcc into head, so a build failure is
-    # swallowed under set -e — verify the binary and rebuild if missing
-    _, out, _ = d.run("[ -x /usr/local/bin/pps_tod ] && echo ok || echo missing")
-    if "missing" in out:
-        print("  [timing] /usr/local/bin/pps_tod missing — rebuilding…")
-        sh(d, "gcc -O2 -Wall -o /usr/local/bin/pps_tod /tmp/pps_tod.c -lpthread "
-              "2>&1 | tail -5", timeout=600)
-        _, out, _ = d.run("[ -x /usr/local/bin/pps_tod ] && echo ok || echo missing")
-        if "missing" in out:
-            print("  [timing] FAIL: pps_tod binary still missing after rebuild")
-            return False
-        sh(d, "systemctl daemon-reload; systemctl restart pps_tod "
-              "pps_tod_watchdog 2>&1 | tail -2")
-    sh(d, "bash /tmp/deploy_all/fix_crlf_and_start.sh 2>&1 | tail -4", show=False)
-    # NTP serving guard: board watchdog must match the repo's script+conf
-    import hashlib
-    wd = os.path.join(REPO, "pps_tod", "pps_tod_watchdog.sh")
-    cf = os.path.join(REPO, "pps_tod", "pps_tod_watchdog.conf")
-    for local, target, remote_name, svc in (
-            (wd, "/usr/local/bin/pps_tod_watchdog.sh", "wd_guard.sh",
-             "pps_tod_watchdog"),
-            (cf, "/etc/pps_tod/pps_tod_watchdog.conf", "wd_conf.conf",
-             "pps_tod_watchdog")):
-        if not os.path.isfile(local):
-            continue
-        h = hashlib.md5(open(local, "rb").read()).hexdigest()
-        _, out, _ = d.run("md5sum %s 2>/dev/null" % target)
-        if not out.startswith(h):
-            print("  [guard] %s differs — deploying repo version…" % target)
-            d.upload(local, remote_name=remote_name)
-            d.run("sed -i 's/\\r$//' /tmp/deploy_all/%s && "
-                  "sh -n /tmp/deploy_all/%s && "
-                  "cp /tmp/deploy_all/%s %s && "
-                  "chmod 755 %s && systemctl restart %s 2>&1 | tail -1"
-                  % (remote_name, remote_name, remote_name, target, target, svc))
+    timing_files = ("pps_tod.c", "pps_tod_watchdog.sh", "pps_tod_watchdog.conf",
+                    "pps_tod_watchdog.service", "pps_tod_rtc_save.sh", "pps_tod_rtc.service",
+                    "pps_tod_rtc.timer", "sanitize-drift.sh", "sanitize-drift.service",
+                    "chrony-restart.conf")
+    for filename in timing_files:
+        d.upload(os.path.join(pt_dir, filename), normalize_lf=True)
+    uploaded_files = " ".join(f"{REMOTE_DIR}/{filename}" for filename in timing_files)
+    installed, _ = sh(d, f"cp {uploaded_files} /tmp/ && "
+                         f"bash {REMOTE_DIR}/install_timing_stack.sh", timeout=600)
+    if not installed:
+        print("  [timing] FAIL: 授时进程安装未完成")
+        return False
     _, out, _ = d.run("systemctl is-active pps_tod pps_tod_watchdog chrony; "
                       "cat /run/pps_tod/status /run/pps_tod/watchdog.state 2>/dev/null")
     print("  " + "\n  ".join(out.rstrip().splitlines()[:22]))
-    locked = "good=1" in out and "ntp_serving=on" in out
-    # stage pass = timing stack installed & running; GNSS lock (good=1) needs
-    # UT986 wiring + satellites and must not abort verify/reboot stages
-    _, svc, _ = d.run("systemctl is-enabled pps_tod pps_tod_watchdog 2>/dev/null; "
-                      "systemctl is-active pps_tod pps_tod_watchdog chrony; "
-                      "[ -e /dev/ttyS7 ] && echo ttyS7-present || echo ttyS7-missing")
-    stack_ok = (svc.count("enabled") == 2 and svc.count("active") == 3
-                and "ttyS7-present" in svc)
+    locked = d.run(TIMING_LOCK_CHECK)[0] == 0
+    stack_ok = d.run(
+        "test -c /dev/ttyS7 && "
+        "systemctl is-enabled --quiet pps_tod.service && "
+        "systemctl is-enabled --quiet pps_tod_watchdog.service && "
+        "systemctl is-active --quiet pps_tod.service && "
+        "systemctl is-active --quiet pps_tod_watchdog.service && "
+        "systemctl is-active --quiet chrony.service")[0] == 0
     print("  [timing] stack=%s lock=%s%s" % (
         "OK" if stack_ok else "FAIL", "OK" if locked else "not-locked",
-        "" if locked else "（无 UT986/未锁星属预期，接线后自动 good=1，不阻塞）"))
+        "" if locked else "（等待 PPS/TOD 新鲜样本和 Chrony 选源）"))
     return stack_ok
 
 

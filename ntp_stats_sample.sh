@@ -20,7 +20,14 @@ for i in 0 1 2 3; do
         iptables -I INPUT -i eth$i -p udp --dport 123 -j ACCEPT 2>/dev/null
 done
 
-SS=$(chronyc -c serverstats 2>/dev/null | tr -d '\r')
+# Keep the five counters used by the existing CSV reader. Chrony 4.3
+# appends additional counters before the per-interface fields we add below.
+SS=$(LC_ALL=C chronyc -c serverstats 2>/dev/null | tr -d '\r' |
+    awk -F, 'NR == 1 && NF >= 5 {
+        for (i = 1; i <= 5; i++)
+            if ($i !~ /^[0-9]+$/) exit
+        printf "%s,%s,%s,%s,%s", $1, $2, $3, $4, $5
+    }')
 [ -n "$SS" ] || SS="0,0,0,0,0"
 
 counts=

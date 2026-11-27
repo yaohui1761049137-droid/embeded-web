@@ -16,6 +16,7 @@ int main(void) {
 
     auth_cleanup();//断开数据库链接，省资源
 
+    printf("Cache-Control: no-store\r\n");
     cgi_header("text/html; charset=utf-8");
 
     /* Inject current user info for frontend JS */

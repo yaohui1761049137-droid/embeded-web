@@ -15,8 +15,8 @@
  *    so counting them has to happen in the netfilter path instead.
  *
  * Output: /var/db/ntp_nic.json, rewritten atomically every -i seconds.
- * Memory is bounded and allocation-free after startup: fixed hash table for
- * clients (linear probing), fixed per-interface slots, fixed 60-minute ring.
+ * Set NTP_HISTORY_DB to persist daily client counts in a separate SQLite DB.
+ * Capture uses bounded tables for clients and fixed per-interface rings.
  *
  * usage: ntp_nic_monitor [-f out.json] [-i secs] [-n nic1,nic2,...] [-C] [-D]
  *   -f  output JSON path        (default /var/db/ntp_nic.json)
@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <signal.h>
+#include <spawn.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -43,6 +44,10 @@
 #include <linux/if_ether.h>
 #include <net/if.h>
 #include <arpa/inet.h>
+#include <inttypes.h>
+#include "ntp_history.h"
+
+extern char **environ;
 
 #define MAX_NICS     8
 #define CLIENT_SLOTS 1024          /* power of two: (i,ip) open addressing */
@@ -95,7 +100,8 @@ static ClientEnt g_clients[CLIENT_SLOTS];
 static const char *out_path = "/var/db/ntp_nic.json";
 static int interval = 5;
 static int use_iptables = 1;
-static volatile int stop_flag = 0;
+static volatile sig_atomic_t stop_flag = 0;
+static const char *history_path;
 
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -252,12 +258,11 @@ static int ntp_mode3(const unsigned char *udp, int len) {
     return (udp[0] & 0x07) == 3;
 }
 
-/* Drain everything currently queued, then return so the caller can do its
- * periodic work.  The socket must be non-blocking: a blocking recvfrom here
- * would park the process in this loop and no JSON would ever be written. */
+/* Drain up to one batch from the nonblocking socket so periodic snapshot
+ * writes still run if packets arrive faster than we can read them. */
 static void capture_drain(int fd) {
     static unsigned char buf[2048];
-    for (;;) {
+    for (int received = 0; received < 4096; received++) {
         struct sockaddr_ll sa;
         socklen_t sl = sizeof(sa);
         ssize_t n;
@@ -289,32 +294,41 @@ static void capture_drain(int fd) {
         slot = nic_slot(sa.sll_ifindex);
         if (slot < 0) continue;
         memcpy(&src_ip, ip + 12, 4);                       /* avoid unaligned load */
-        account(&g_nics[slot], src_ip, ntp_mode3(udp + 8, udp_len - 8), time(NULL));
+        int mode3 = ntp_mode3(udp + 8, udp_len - 8);
+        time_t now = time(NULL);
+        /* The history needs a complete base NTP header in the first IPv4
+         * fragment. Keep the older real-time validity counter as defined. */
+        if (history_path && mode3 && udp_len >= 56 &&
+            ((udp[4] << 8) | udp[5]) >= 56 && ((ip[2] << 8) | ip[3]) >= ihl + 56 &&
+            !(ip[6] & 0x1f) && ip[7] == 0)
+            ntp_history_record(g_nics[slot].name, ntohl(src_ip), now);
+        account(&g_nics[slot], src_ip, mode3, now);
     }
 }
 
 /* ── iptables OUTPUT counters ──────────────────────────────────────── */
 
-/* fork/exec (no shell), slurp stdout, report the child's exit status.
+/* Spawn without a shell. The history writer can be active concurrently.
  * status may be NULL.  Returns bytes read, or -1 on spawn failure. */
 static int run_capture(char *const argv[], char *out, size_t outlen, int *status) {
     int pfd[2];
     pid_t pid;
+    posix_spawn_file_actions_t actions;
     size_t used = 0;
-    int wstat = 0;
+    int wstat = 0, rc;
     if (out && outlen) out[0] = '\0';
     if (pipe(pfd) < 0) return -1;
-    pid = fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        dup2(pfd[1], STDOUT_FILENO);
-        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
-        close(pfd[0]); close(pfd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
+    rc = posix_spawn_file_actions_init(&actions);
+    if (rc == 0) {
+        rc = posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+        if (!rc) rc = posix_spawn_file_actions_addclose(&actions, pfd[0]);
+        if (!rc) rc = posix_spawn_file_actions_addclose(&actions, pfd[1]);
+        if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        if (!rc) rc = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
     }
     close(pfd[1]);
+    if (rc != 0) { close(pfd[0]); return -1; }
     while (out && used < outlen - 1) {
         ssize_t r = read(pfd[0], out + used, outlen - 1 - used);
         if (r <= 0) break;
@@ -439,7 +453,14 @@ static void write_json(void) {
     if (!f) { logmsg("cannot write %s: %s", tmp, strerror(errno)); return; }
     fchmod(fileno(f), 0644);
 
-    fprintf(f, "{\"ts\":%ld,\"sec_t0\":%ld,\"nics\":[", (long)now, (long)now - SSEC + 1);
+    fprintf(f, "{\"ts\":%ld,", (long)now);
+    if (history_path) {
+        uint64_t dropped;
+        const char *state = ntp_history_state(&dropped);
+        fprintf(f, "\"history\":{\"state\":\"%s\",\"dropped\":%" PRIu64 ",\"interval\":%d},",
+                state, dropped, interval);
+    }
+    fprintf(f, "\"sec_t0\":%ld,\"nics\":[", (long)now - SSEC + 1);
     for (i = 0; i < g_nnic; i++) {
         if (!g_nics[i].used) continue;
         /* Both windows are published: the cumulative totals (since daemon
@@ -599,6 +620,10 @@ int main(int argc, char **argv) {
     logmsg("started: %d nic(s), out=%s, interval=%ds, rsp_source=%s",
            g_nnic, out_path, interval, use_iptables ? "iptables" : "disabled");
 
+    history_path = getenv("NTP_HISTORY_DB");
+    if (history_path && *history_path) ntp_history_start(history_path);
+    else history_path = NULL;
+
     if (use_iptables) {
         ipt_setup();
         ipt_baseline();     /* rsp is reported since this daemon start */
@@ -624,6 +649,10 @@ int main(int argc, char **argv) {
     }
 
     close(fd);
+    if (history_path) {
+        ntp_history_stop();
+        write_json();
+    }
     logmsg("exit");
     return 0;
 }

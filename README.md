@@ -1,12 +1,22 @@
-# embeded-web — Lighttpd + CGI Multi-User Web System
+# embeded-web 授时管理系统
 
-嵌入式 Web 管理系统，基于 **Lighttpd 1.4.59 + C CGI**，运行在 LubanCat ARM aarch64 开发板上。
+基于 Lighttpd 和 C CGI 的嵌入式 Web 管理系统，运行在 ARM64 Linux 开发板上。
 
 通过 NetworkManager（nmcli）对开发板本机网卡（eth0-3）进行网络参数配置：静态 IPv4（IP/掩码/网关）、
 可选 DNS、静态 IPv6，支持网卡切换与 eth0 变更自动回滚。
 
 「时间服务校验设置」Tab 展示 PPS+TOD+chrony 授时状态（chronyc sources/tracking + pps_tod 状态文件），
 并可切换 UT986 GNSS 接收机工作模式（GNSS 全系统 / GPS / 北斗 / Galileo / GLONASS）。
+
+## 2026 年 11 月更新
+
+- **实时监控**。每个网口先按累计 UDP/123 请求包数降序取前 32 个客户端 IP，再从中筛出所选时间范围内活跃的客户端。默认「近 1 分钟」只显示其中最近 60 秒发过请求的 IP，沿用累计排名。
+- **NTP 客户端历史**。在「服务监控及报警」中按网口、完整 IPv4 地址和起止日期查询。默认最近 7 天，每页 50 条。历史按北京时间保留最近 30 个自然日，并在所选日期内按网口和 IP 汇总首次请求、最近请求和请求次数。
+- **本地历史文件**。新版采集服务将设备收到的 IPv4 NTP 客户端请求写入 `/var/lib/ntp-client-history/history.sqlite3`，包括被访问规则拒绝的请求。已写入的记录可在设备重启后查询。管理操作仍记录在 `/var/db/myapp.db` 的 `audit_log` 表。
+- **设备登录**。登录页使用简体中文和本地 NTS Logo，顶部导航提供独立的「修改密码」和「退出登录」入口。
+- **卫星失锁与守时**。铷钟持续提供有效 PPS 和 TOD 时，设备继续向已放行的客户端授时。PPS/TOD 看门狗记录异常并按限额尝试恢复采集。参考链路完全中断时，Chrony 按现有配置报告同步状态。
+
+使用说明见 [Word 用户手册](docs/用户使用说明-embeded-web-v2.docx)。已运行的 Debian 12 设备可按 [NTP 客户端历史升级说明](deploy/ntp-history-upgrade.md) 更新监控组件和相关页面。升级脚本先备份文件，再安装并验证采集服务。历史从新版采集服务启用时开始积累。
 
 ## 功能
 
@@ -26,16 +36,17 @@
 - **NTP 流量监控**（近 24h 请求量趋势 + 四网口请求量柱状图；chronyc serverstats 与 iptables
   每网口计数每分钟采样落盘；uPlot 渲染，悬停读数 + 摘要数字卡）
 - **逐网口授时监测**（`ntp-nic-monitor.service`：AF_PACKET 抓入向请求给出每口**客户端明细**，
-  iptables OUTPUT 计数给出每口**应答量与应答率**；快照 `/var/db/ntp_nic.json` 每 5 秒原子更新，
+  iptables OUTPUT 计数给出每口**应答量与应答率**；快照 `/var/db/ntp_nic.json` 默认每秒原子更新，
   前端「各网口授时服务状态」+「客户端明细」两块面板）
+- **NTP 客户端历史**（`ntpmon.cgi?action=history` 登录后只读查询，独立 SQLite 文件按天汇总，采集进程每 5 秒批量写入）
 - **系统日志查看**（root 专属 Tab：pps_tod 当日日志 / pps_tod 看门狗 / lighttpd
   access·error 四类来源，行数与关键字过滤；`log.cgi` 用固定 id→路径白名单，只读文件尾部 256KB）
 - **业务审计日志**（网络配置修改、接收机模式切换、NTP 黑白名单变更自动记录操作者和时间到 `audit_log` 表）
 - **SQLite 存储**（WAL 模式，多进程 CGI 并发安全）
-- **171 项自动化测试**（`test_gate.sh`，宿主机离线全绿，含 NMCLI_OVERRIDE / CHRONYC_OVERRIDE / NTPMON_HELPER_OVERRIDE / LOGVIEW_ROOT / NTPMON_NIC_FILE 假命令与假数据）
+- **离线自动化测试**（`test_gate.sh`，覆盖认证、网络配置、授时、日志和 NTP 监控，含历史存储与 CGI 查询）
 - **逐网口端到端测试**（`test_ntp_nic.sh`，真实注入 + 物理收包计数交叉验证，25 项）
 
-## 四项需求现状
+## 2026 年 9 月验证记录
 
 > 2026-09-17 · 完整方案、验证记录与遗留边界见 [`docs/requirements-summary-2026-09-17.md`](docs/requirements-summary-2026-09-17.md)
 
@@ -104,7 +115,7 @@ console 手工 `chronyc` 的规则**不持久、不入审计、Web 表格看不�
 │                              │
 │  network.cgi ?port=eth0 ─────│  ← nmcli 读写 + 回滚编排 + 审计
 │  timesync.cgi ?action=... ───│  ← chrony/pps_tod 状态 + UT986 模式切换
-│  ntpmon.cgi ?action=... ─────│  ← NTP 黑白名单 + 请求量图表数据
+│  ntpmon.cgi ?action=... ─────│  ← NTP 黑白名单、流量图表与客户端历史
 │                              │
 │  audit_log (业务操作)        │
 └──────────────┬───────────────┘
@@ -146,13 +157,14 @@ embeded_Lighttpd/
 │   ├── nmcli.h / nmcli.c      本地网卡配置库（fork/execvp 调用 nmcli + 参数校验 + 掩码⇄前缀）
 │   ├── timesync.h / timesync.c 时间同步库（chronyc 执行/解析、状态文件读取、UT986 模式切换）
 │   ├── ntpmon.h / ntpmon.c    NTP 监控库（ACL 规则读写与校验、采样 CSV 解析、ACL helper 调用）
+│   ├── ntp_history.h / ntp_history.c  NTP 客户端历史采集、持久化与分页查询
 │   ├── common.h / common.c    CGI 公共库（HTTP/POST 解析）
 │   ├── login.cgi.c            登录（DB 验证 + 双 Cookie + 回滚确认标记）
 │   ├── logout.cgi.c           登出（销毁 Session）
 │   ├── main.cgi.c             控制面板入口（Session 校验）
 │   ├── network.cgi.c          网络配置（nmcli 读写 + 回滚编排 + 审计）
 │   ├── timesync.cgi.c         时间同步（PPS/TOD 状态 + 接收机模式，见 Tab「时间服务校验设置」）
-│   ├── ntpmon.cgi.c           NTP 监控（黑白名单 + 流量图表，见 Tab「服务监控及报警」）
+│   ├── ntpmon.cgi.c           NTP 访问控制、实时监控与客户端历史查询
 │   ├── db_init.c              数据库初始化（创建 root 用户）
 │   ├── user_list.cgi.c        [root] 用户列表
 │   ├── user_create.cgi.c      [root] 创建用户
@@ -161,14 +173,16 @@ embeded_Lighttpd/
 │   ├── user_delete.cgi.c      [root] 删除用户
 │   └── user_change_pass.cgi.c 用户自改密（当前密码验证 + 策略 + 踢会话）
 ├── www/
-│   ├── index.html             登录页面
-│   ├── control_panel.html     控制面板（7 Tab；网口由 NICS 注册表驱动，时间同步/NTP 监控见对应 Tab）
+│   ├── index.html             中文登录页面
+│   ├── nts-logo.jpg           登录页 NTS Logo
+│   ├── control_panel.html     控制面板（含实时监控和 NTP 客户端历史）
 │   ├── change.html            修改密码页面（自改密入口）
 │   ├── style.css              全局样式
 │   ├── uPlot.iife.min.js      图表库（vendored v1.6.32，MIT，离线可用）
 │   └── uPlot.min.css          图表库样式（vendored）
 ├── docs/adr/                  ADR 决策记录（0002 = 密码策略，0003 = 本地网络配置）
 ├── docs/ntp-monitor.md        NTP 监控设计说明（数据源、ACL 语义与重启策略）
+├── docs/用户使用说明-embeded-web-v2.docx  设备用户手册
 ├── docs/foolproof-deploy.md   傻瓜式部署手册（Step1–Step9 全流程 + 踩坑速查总表）
 ├── docs/headless-deploy-guide.md  无 HDMI/无外网排障手册（按现象查：SSH/死锁/授时三层）
 ├── docs/timing-wiring-2026-09-20/ 授时链路接线图（照片标注版 + 原理图 + 接线表）
@@ -180,19 +194,24 @@ embeded_Lighttpd/
 ├── rollback-recover.service   开机回滚恢复 oneshot 服务
 ├── chrony_acl_apply.sh        NTP 黑白名单应用助手（root，经 sudoers 白名单调用）
 ├── ntp_stats_sample.sh        NTP 统计采样器（每分钟，iptables + chronyc → CSV）
+├── ntp_nic_monitor.c          逐网口采集、实时快照与客户端历史写入
 ├── ntp-stats.service/.timer   采样器 systemd 定时单元
 ├── fake_nmcli.sh              宿主机离线测试用假 nmcli（NMCLI_OVERRIDE）
 ├── fake_chronyc.sh            宿主机离线测试用假 chronyc（CHRONYC_OVERRIDE）
 ├── fake_ntp_acl_helper.sh     宿主机离线测试用假 ACL helper（NTPMON_HELPER_OVERRIDE）
 ├── test_suite.sh              板端端到端测试（真实 nmcli）
-├── test_gate.sh               宿主机门卫单测（CGI 级，无需板子，120 项）
+├── test_gate.sh               宿主机 CGI 与业务回归测试
 ├── test_users.c               宿主机用户模块单测（API 级，无需板子）
 └── test_frontend.py           前端 NICS 注册表 ↔ nmcli.c 网口枚举 + CGI action 契约一致性测试（离线）
 ```
 
 ## 快速开始
 
-### 一键部署（推荐，幂等可重跑）
+### Debian 12 上的已有设备
+
+在设备上的新版源码目录执行 `sudo bash deploy/update_ntp_history.sh "$PWD"`，详见 [原地升级说明](deploy/ntp-history-upgrade.md)。Debian 12 使用系统提供的 Lighttpd 和 Chrony；统计采样兼容 Chrony 4.3 的 `serverstats` 输出。
+
+### Debian 10 离线一键部署（可重复执行）
 
 ```bat
 pip install paramiko
@@ -201,10 +220,9 @@ python deploy\deploy_all.py --with-timing      :: 含 Step9 授时链路（需 U
 python deploy\deploy_all.py --reboot --with-timing   :: 完整版（含断电重启复测）
 ```
 
-- 默认参数：`--host 192.168.1.111 --user root --board-password root
-  --panel-password Testpassword1234@@`，换板卡/密码用 flags 覆盖。
+- 默认目标为 `root@192.168.1.111`。部署时用 `--host`、`--user`、`--board-password` 和 `--panel-password` 指定目标与现场凭据。
 - **逐阶段幂等**：preflight → 离线依赖 → HTTPS → CGI 编译 → 面板密码 →
-  系统集成（含 time-wait-sync mask）→ 功能验证 12/12 →（可选）授时栈+守卫 →
+  系统集成（含 time-wait-sync mask）→ 功能验证 12/12 →（可选）PPS/TOD 授时栈 →
   （可选）重启复测；已部署的部分自动跳过，任一阶段失败即停并提示重跑，
   重跑不会重复已完成的动作。全部复用仓库里已真机验证的板端脚本，
   驱动只做编排与验收。
@@ -212,7 +230,7 @@ python deploy\deploy_all.py --reboot --with-timing   :: 完整版（含断电重
   （root/admin → 你指定的 `--panel-password`），结束时把密码记下来。
 - 2026-09-23 实机验证：已部署板重跑 7/7 阶段 PASS（全跳过 + 功能 12/12）。
 
-### 手动分步（兜底，Step1–Step9）
+### Debian 10 手动分步（Step1–Step9）
 
 > 每一步的验收标准、失败对照与踩坑速查总表见
 > [`docs/foolproof-deploy.md`](docs/foolproof-deploy.md)（Step1–Step9 全流程，
@@ -230,7 +248,7 @@ python deploy\deploy_all.py --reboot --with-timing   :: 完整版（含断电重
 | `deploy/` | SSH 引导 / 板上构建 / 系统集成 / uart7 overlay / 授时栈部署 / 登录流与 12 步功能验证 |
 | `pps_tod/` | PPS+TOD→chrony 授时栈源码 ×10（默认串口 ttyS3 **必须传 `-t /dev/ttyS7`**，GPIO 默认 chip3:line5 已对） |
 
-### 依赖
+### Debian 10 离线依赖
 
 - **目标板**：ARM aarch64，Debian Buster（鲁班猫官方镜像即可），gcc 8.3+
 - **运行时**：Lighttpd 1.4.59+ (with mod_openssl)（用 `debs/` 离线安装，板卡无需外网），
@@ -259,7 +277,7 @@ scp -o BatchMode=yes src.tar.gz www\* root@192.168.1.111:/tmp/
 scp -o BatchMode=yes deploy\build_on_board.sh root@192.168.1.111:/tmp/
 ssh -o BatchMode=yes root@192.168.1.111 "bash /tmp/build_on_board.sh"      :: 验收 DEPLOY-OK
 
-:: Step5 登录流验证（顺带设置正式密码 Testpassword1234@；跳过则 Step7 无法登录）
+:: Step5 验证首次登录和改密流程
 python deploy\verify_login.py
 
 :: Step6 系统集成（sudoers 白名单×2 / dialout / NTP 监控栈 / 回滚看门狗，一键脚本）
@@ -354,6 +372,7 @@ UT986 接收机 ── 1PPS 秒脉冲 ─▶ GPIO3_A5 ─(gpiochip 边沿事件,
 - **可靠性配套**：`pps_tod_watchdog`（样本断流 30s → 有界重启；参考丢失 → DEGRADED 告警，
   1 小时 3 次上限；7 项故障注入实测通过）+ RTC 每 6h 保存 + drift 消毒；
   「服务监控及报警」Tab 提供 NTP 黑白名单与请求量图表（见 `docs/ntp-monitor.md`）。
+- **卫星失锁与守时**。铷钟仍提供有效 PPS 和 TOD 时，板卡继续向已放行客户端提供 NTP 授时。参考链路中断时，由 Chrony 按现有配置报告同步状态。
 - 方案细节与验证记录见 `docs/gps-pps-time-sync.md`、`pps_tod/README.md` 及授时子系统交付文档
   （`PPS_TOD_chrony-会话交付总结.md`、`鲁班猫2N-PPS-TOD-chrony-实施记录.md`）；
   串口/PPS 的物理接线与设备树启用（uart7-m1 overlay）见 `docs/timing-wiring-2026-09-20/`
@@ -378,7 +397,7 @@ UT986 接收机 ── 1PPS 秒脉冲 ─▶ GPIO3_A5 ─(gpiochip 边沿事件,
 ./test_gate.sh
 ```
 
-`test_gate.sh` 内置四层，共 120 项：
+`test_gate.sh` 覆盖以下功能。
 - CGI 级门卫测试（gate 阶梯 + 登录/登出 + 用户 CRUD 冒烟）
 - API 级用户模块测试（`test_users.c` 直接断言 users 模块的不变量：自删/删 root/禁最后
   root 拒绝、审计行 target_user_id 正确）
@@ -394,9 +413,12 @@ UT986 接收机 ── 1PPS 秒脉冲 ─▶ GPIO3_A5 ─(gpiochip 边沿事件,
   临时文件 + 假 helper，离线跑 ntpmon.cgi——stats 解析（含计数器归零断点与近 1h 增量）、
   CSV 缺失降级、admin 只读放行/改 ACL 403、CSRF/非法 CIDR/重复与不存在规则拒绝、
   helper 参数逐字断言与失败透传
+- NTP 客户端历史测试（`test_ntp_history.c`、`test_ntp_history_cgi.py`）覆盖同一网口 1000 个 IP 分页、跨日汇总、30 天清理、重启保留及查询权限。
 - 前端注册表一致性：`test_frontend.py` 解析 `control_panel.html` 的 `NICS` 与
   `nmcli.c` 的 `g_nics`，断言网口列表双向一致；并断言 timesync.cgi / ntpmon.cgi 的各
   action 在前端 URL 与 C 端处理器同步存在（渲染本身由浏览器截图核对）
+
+运行 `python3 test_pps_tod_watchdog.py` 可离线验证 PPS/TOD 看门狗的告警、恢复限额与 Chrony 访问规则隔离。
 
 板端端到端测试（需 LubanCat 在线，配置真实 nmcli；凭据按环境传入）：
 

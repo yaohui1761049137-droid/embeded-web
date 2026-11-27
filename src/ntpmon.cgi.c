@@ -2,6 +2,7 @@
  * 「服务监控及报警」tab.
  *
  * GET  ?action=stats                        (any session) → JSON
+ * GET  ?action=history                      (any session) → JSON
  * POST ?action=acl_op&op=add|remove&...     (root only, CSRF) → JSON
  *
  * ACL semantics (chrony 3.4): additions apply at run time via `chronyc
@@ -12,6 +13,12 @@
 #include "auth.h"
 #include "gate.h"
 #include "ntpmon.h"
+#include "ntp_history.h"
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <string.h>
 
 #define NTPMON_JSON_MAX 262144
@@ -39,6 +46,142 @@ static int handle_stats(void) {
     }
     cgi_header("application/json");
     printf("%s", out);
+    return 0;
+}
+
+/* The history filters are short URL values. Reject truncation, ambiguous
+ * repeated parameters, and malformed escapes before interpreting them. */
+static int history_param(const char *name, char *out, size_t size) {
+    const char *query = get_env("QUERY_STRING");
+    size_t length = strlen(name);
+    int seen = 0;
+    *out = '\0';
+    while (*query) {
+        const char *end = query + strcspn(query, "&");
+        if ((size_t)(end - query) > length && query[length] == '=' &&
+            strncmp(query, name, length) == 0) {
+            const char *p = query + length + 1;
+            size_t n = 0;
+            if (seen++) return -1;
+            while (p < end) {
+                unsigned char c = *p++;
+                if (c == '%') {
+                    if (end - p < 2 || !isxdigit((unsigned char)p[0]) ||
+                        !isxdigit((unsigned char)p[1])) return -1;
+                    char digits[] = { p[0], p[1], 0 };
+                    c = (unsigned char)strtoul(digits, NULL, 16);
+                    p += 2;
+                } else if (c == '+') {
+                    c = ' ';
+                }
+                if (c == 0 || n + 1 >= size) return -1;
+                out[n++] = (char)c;
+            }
+            out[n] = '\0';
+        }
+        query = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
+static const char *history_status(uint64_t *dropped) {
+    const char *path = get_env("NTPMON_NIC_FILE");
+    FILE *file = fopen(*path ? path : "/var/db/ntp_nic.json", "r");
+    char prefix[256], reported[16];
+    long long ts;
+    int interval;
+    *dropped = 0;
+    if (!file) return "stopped";
+    if (!fgets(prefix, sizeof(prefix), file)) prefix[0] = '\0';
+    fclose(file);
+    if (sscanf(prefix, "{\"ts\":%lld,\"history\":{\"state\":\"%15[a-z]\",\"dropped\":%" SCNu64
+                       ",\"interval\":%d}", &ts, reported, dropped, &interval) != 4)
+        return "stopped";
+    if (interval < 1 || llabs((long long)time(NULL) - ts) > 10 + 3LL * interval)
+        return "stopped";
+    if (strcmp(reported, "starting") == 0) return "starting";
+    if (strcmp(reported, "degraded") == 0) return "degraded";
+    if (strcmp(reported, "ok") == 0) return "ok";
+    return "stopped";
+}
+
+static int history_error(const char *message) {
+    cgi_header("application/json");
+    printf("{\"status\":\"error\",\"message\":\"%s\"}", message);
+    return 0;
+}
+
+static int handle_history(void) {
+    time_t now = time(NULL);
+    int64_t today = ntp_history_day(now);
+    NtpHistoryQuery query = { .from_day = today - 6, .to_day = today, .ip = -1, .page = 1 };
+    NtpHistoryPage result;
+    char nic[IFNAMSIZ], ip[INET_ADDRSTRLEN], from[11], to[11], page[12];
+    struct in_addr addr;
+    struct stat info;
+    uint64_t dropped;
+    const char *state, *path = get_env("NTP_HISTORY_DB");
+
+    printf("Cache-Control: no-store\r\n");
+    if (strcmp(get_env("REQUEST_METHOD"), "GET") != 0)
+        return history_error("请使用 GET 查询历史记录");
+    if (history_param("nic", nic, sizeof(nic)) || history_param("ip", ip, sizeof(ip)) ||
+        history_param("from", from, sizeof(from)) || history_param("to", to, sizeof(to)) ||
+        history_param("page", page, sizeof(page)))
+        return history_error("查询参数无效");
+    if (strpbrk(nic, "/: \t\r\n")) return history_error("网口名称无效");
+    query.nic = nic;
+    if (*ip) {
+        if (inet_pton(AF_INET, ip, &addr) != 1) return history_error("请输入完整 IPv4 地址");
+        query.ip = ntohl(addr.s_addr);
+    }
+    if ((*from && ntp_history_parse_day(from, &query.from_day) != 0) ||
+        (*to && ntp_history_parse_day(to, &query.to_day) != 0) || query.from_day > query.to_day)
+        return history_error("日期范围无效");
+    if (*page) {
+        long number;
+        if (strspn(page, "0123456789") != strlen(page)) return history_error("页码无效");
+        errno = 0;
+        number = strtol(page, NULL, 10);
+        if (errno || number < 1 || number > INT_MAX) return history_error("页码无效");
+        query.page = (int)number;
+    }
+    if (query.from_day < today - NTP_HISTORY_DAYS + 1)
+        query.from_day = today - NTP_HISTORY_DAYS + 1;
+    if (query.to_day > today) query.to_day = today;
+
+    state = history_status(&dropped);
+    if (!*path) path = NTP_HISTORY_DB;
+    if (stat(path, &info) != 0 && errno == ENOENT) {
+        memset(&result, 0, sizeof(result));
+        if (!strcmp(state, "ok")) state = "degraded";
+    } else if (ntp_history_read(path, &query, &result) != 0) {
+        if (strcmp(state, "starting") != 0)
+            return history_error("历史记录暂时无法读取，请稍后重试");
+        memset(&result, 0, sizeof(result));
+    }
+
+    cgi_header("application/json");
+    printf("{\"status\":\"ok\",\"total\":%" PRId64 ",\"page\":%d,\"page_size\":%d,\"server_ts\":%" PRId64 ","
+           "\"history_state\":\"%s\",\"dropped\":%" PRIu64 ",\"interfaces\":[",
+           result.total, query.page, NTP_HISTORY_PAGE_SIZE, (int64_t)now, state, dropped);
+    for (int i = 0; i < result.interface_count; i++) {
+        char escaped[IFNAMSIZ * 4];
+        json_escape_into(result.interfaces[i], escaped, sizeof(escaped));
+        printf("%s\"%s\"", i ? "," : "", escaped);
+    }
+    printf("],\"rows\":[");
+    for (int i = 0; i < result.count; i++) {
+        const NtpHistoryRow *row = &result.rows[i];
+        char escaped[IFNAMSIZ * 4];
+        json_escape_into(row->nic, escaped, sizeof(escaped));
+        addr.s_addr = htonl(row->ip);
+        inet_ntop(AF_INET, &addr, ip, sizeof(ip));
+        printf("%s{\"nic\":\"%s\",\"ip\":\"%s\",\"first_seen\":%" PRId64
+               ",\"last_seen\":%" PRId64 ",\"requests\":%" PRId64 "}",
+               i ? "," : "", escaped, ip, row->first_seen, row->last_seen, row->requests);
+    }
+    puts("]}");
     return 0;
 }
 
@@ -128,6 +271,10 @@ int main(void) {
     if (strcmp(action, "stats") == 0) {
         auth_cleanup();
         return handle_stats();
+    }
+    if (strcmp(action, "history") == 0) {
+        auth_cleanup();
+        return handle_history();
     }
 
     if (strcmp(action, "acl_op") == 0) {

@@ -57,9 +57,11 @@ for src in login.cgi.c logout.cgi.c main.cgi.c network.cgi.c \
            user_toggle.cgi.c user_delete.cgi.c user_change_pass.cgi.c \
            timesync.cgi.c ntpmon.cgi.c log.cgi.c; do
     name=$(echo "$src" | sed 's/\.cgi\.c//').cgi
+    extras=()
+    if [[ $name == ntpmon.cgi ]]; then extras=("$SRC/ntp_history.c"); fi
     gcc -Wall -O2 -o "$BIN/$name" "$SRC/$src" "$SRC/common.c" "$SRC/auth.c" \
         "$SRC/gate.c" "$SRC/users.c" "$SRC/nmcli.c" "$SRC/timesync.c" \
-        "$SRC/ntpmon.c" "$SRC/sha256.c" \
+        "$SRC/ntpmon.c" "$SRC/sha256.c" "${extras[@]}" \
         "$WORK/sqlite3.o" -lpthread -ldl
 done
 gcc -Wall -O2 -o "$BIN/db_init" "$SRC/db_init.c" "$SRC/auth.c" "$SRC/gate.c" \
@@ -114,12 +116,14 @@ BODY="user=root&pass=wrongpass"
 RESP=$(printf '%s' "$BODY" | DB_PATH="$DB" REQUEST_METHOD=POST \
        CONTENT_LENGTH=${#BODY} "$BIN/login.cgi")
 assert_contains "error status" '"status":"error"' "$RESP"
+assert_contains "login error in Simplified Chinese" '用户名或密码错误' "$RESP"
 
 # ── Test 6: main.cgi 有效 session → 通过门卫 ────────────────────────
 echo "6. Page gate: valid session"
 RESP=$(DB_PATH="$DB" HTTP_COOKIE="$SID; $CSRF" "$BIN/main.cgi")
 assert_contains "session passed" "window._currentUser" "$RESP"
 assert_contains "root role injected" 'role:"root"' "$RESP"
+assert_contains "authenticated panel must not be cached" 'Cache-Control: no-store' "$RESP"
 
 # ── Test 7-7f: network.cgi against fake nmcli (NMCLI_OVERRIDE) ──────
 # Offline: no board, no NetworkManager, no sudo.  ROLLBACK_FILE keeps
@@ -287,7 +291,7 @@ assert_contains "redirect index" "Location: /index.html" "$RESP"
 
 # ── Test 15: logout → 清双 Cookie ───────────────────────────────────
 echo "15. Logout: clears cookies"
-RESP=$(DB_PATH="$DB" HTTP_COOKIE="$SID; $CSRF" "$BIN/logout.cgi")
+RESP=$(DB_PATH="$DB" HTTP_COOKIE="$SID; $CSRF" REQUEST_METHOD=POST "$BIN/logout.cgi")
 assert_contains "302 redirect" "Status: 302" "$RESP"
 assert_contains "session cleared" "session_id=;" "$RESP"
 assert_contains "csrf cleared" "csrf_token=;" "$RESP"
@@ -847,6 +851,18 @@ if [ $TU_RC -ne 0 ]; then
 else
     green "  ✅ users module tests passed"
     PASS=$((PASS + 1))
+fi
+
+echo ""
+echo "── NTP client history ──"
+gcc -Wall -O2 -I"$SRC" -o "$BIN/test_ntp_history" "$(dirname "$0")/test_ntp_history.c" \
+    "$SRC/ntp_history.c" "$WORK/sqlite3.o" -pthread -ldl
+if "$BIN/test_ntp_history" "$WORK/ntp-history" &&
+   python3 "$(dirname "$0")/test_ntp_history_cgi.py" "$BIN/ntpmon.cgi" "$DB" "$A_SID" \
+       "$WORK/ntp-history/history.sqlite3"; then
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
 fi
 
 # ── Frontend registry consistency (offline) ─────────────────────────
